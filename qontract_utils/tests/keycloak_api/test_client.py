@@ -8,7 +8,10 @@ from pytest_httpserver import HTTPServer
 from qontract_utils.hooks import Hooks
 from qontract_utils.keycloak_api import KeycloakApi
 from qontract_utils.keycloak_api.client import KeycloakBadRequestError
-from qontract_utils.keycloak_api.models import ManagedKeycloakClient
+from qontract_utils.keycloak_api.models import (
+    ManagedKeycloakClient,
+    ManagedKeycloakProtocolMapper,
+)
 
 REGISTER_PATH = "/clients-registrations/default"
 
@@ -60,6 +63,40 @@ def test_register_client_sends_correct_body_and_auth(httpserver: HTTPServer) -> 
     assert body["redirectUris"] == ["https://example.com/callback"]
 
 
+def test_register_client_sends_audience_mapper_and_attributes(
+    httpserver: HTTPServer,
+) -> None:
+    api = _make_api(httpserver, initial_access_token="initial-token")
+    httpserver.expect_request(REGISTER_PATH, method="POST").respond_with_json(
+        {"clientId": "my-client", "secret": "s3cr3t", "registrationAccessToken": "reg"}
+    )
+    api.register_client(
+        _managed_client(
+            client_id="my-client",
+            protocol_mappers=[
+                ManagedKeycloakProtocolMapper(
+                    name="my-api-audience",
+                    protocol_mapper="oidc-audience-mapper",
+                    config={
+                        "included.custom.audience": "my-api",
+                        "access.token.claim": "true",
+                        "id.token.claim": "false",
+                    },
+                )
+            ],
+            extra_attributes={"pkce.code.challenge.method": "S256"},
+        )
+    )
+
+    request = next(req for req, _ in httpserver.log if req.path == REGISTER_PATH)
+    body = request.get_json()
+    assert body["protocolMappers"][0]["protocolMapper"] == "oidc-audience-mapper"
+    assert body["protocolMappers"][0]["config"]["included.custom.audience"] == (
+        "my-api"
+    )
+    assert body["attributes"] == {"pkce.code.challenge.method": "S256"}
+
+
 def test_default_user_agent_identifies_qontract_utils(httpserver: HTTPServer) -> None:
     api = _make_api(httpserver, initial_access_token="initial-token")
     httpserver.expect_request(REGISTER_PATH, method="POST").respond_with_json(
@@ -74,6 +111,29 @@ def test_default_user_agent_identifies_qontract_utils(httpserver: HTTPServer) ->
 
     request = next(req for req, _ in httpserver.log if req.path == REGISTER_PATH)
     assert request.headers["User-Agent"].startswith("qontract-utils/")
+
+
+def test_proxy_routes_requests_through_proxy(httpserver: HTTPServer) -> None:
+    api = KeycloakApi(
+        url="http://keycloak.invalid/auth/realms/x",
+        initial_access_token="initial-token",
+        timeout=5,
+        max_retries=0,
+        proxy=httpserver.url_for(""),
+    )
+    httpserver.expect_request(
+        "/auth/realms/x/clients-registrations/default", method="POST"
+    ).respond_with_json(
+        {
+            "clientId": "my-client",
+            "secret": "s3cr3t",
+            "registrationAccessToken": "reg-token",
+        }
+    )
+
+    result = api.register_client(_managed_client())
+
+    assert result.registration_access_token == "reg-token"
 
 
 def test_custom_user_agent_overrides_default(httpserver: HTTPServer) -> None:
@@ -156,6 +216,8 @@ def test_register_client_400_raises_bad_request_error_with_client_id_hint(
         {
             "error": "invalid_client_metadata",
             "error_description": "Client Already Exists",
+            "registrationAccessToken": "fake-registration-token",
+            "secret": "fake-client-secret",
         },
         status=400,
     )
@@ -167,6 +229,8 @@ def test_register_client_400_raises_bad_request_error_with_client_id_hint(
     assert "my-client" in message
     assert "already registered" in message
     assert "Client Already Exists" in message
+    assert "fake-registration-token" not in message
+    assert "fake-client-secret" not in message
 
 
 def test_register_client_non_400_error_passes_through_unchanged(
@@ -390,6 +454,8 @@ def test_update_client_400_raises_bad_request_error_with_response_body(
         {
             "error": "invalid_client_metadata",
             "error_description": "Invalid redirect uri",
+            "registrationAccessToken": "fake-registration-token",
+            "secret": "fake-client-secret",
         },
         status=400,
     )
@@ -404,6 +470,8 @@ def test_update_client_400_raises_bad_request_error_with_response_body(
     message = str(exc_info.value)
     assert "my-client" in message
     assert "Invalid redirect uri" in message
+    assert "fake-registration-token" not in message
+    assert "fake-client-secret" not in message
 
 
 def test_update_client_non_400_error_passes_through_unchanged(
